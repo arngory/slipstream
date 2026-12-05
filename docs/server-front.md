@@ -63,6 +63,15 @@ device's key could fill them all. Handshakes count among the places; picoquic's 
 Retry (64 handshakes) is off, as a Retry goes nowhere here. A packet picoquic closes the connection for (a frame it
 takes as a protocol violation) gets the close in its answer: the connection goes before the next query.
 
+A new connection over a limit goes at once, answered empty, but its packets are kept: the device's newest refused
+connection (per Initial connection ID without a device), up to 16 packets, as many such flights as
+`--max-connections`, each for 30 s. When the client gets in (its old connection silent 5 s, or a place free), the
+connection is given them before its first answer, which acknowledges them. picoquic's client sends nothing of its
+ClientHello again until it has sent all of it, and sends no more of it than its first window (ten packets) until part
+of that is acknowledged: a ClientHello longer than that (OpenSSL 3.5's hybrid key share at any zone, or any at a zone
+near the longest) whose first window was refused left the client sending only PINGs until its handshake gave up
+(30 s). A first window lost before the server (none of it arrives) still ends that way: only the client can repeat it.
+
 ## What the server answers
 
 - Each query gets at most one answer: the next QUIC packet of its connection, or an empty one.

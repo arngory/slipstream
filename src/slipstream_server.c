@@ -890,8 +890,9 @@ static slipstream_server_ctx_t* server_ctx_of(picoquic_cnx_t* cnx, slipstream_se
  * 400 ms: a client restarted, or a phone on a new network, left it
  * behind), else the new one does: false, and the caller closes it. A
  * connection closed already (a CONNECTION_CLOSE in the packet) takes no
- * place. */
-static bool server_admit(picoquic_cnx_t* cnx, bool has_device, uint64_t device, uint64_t now) {
+ * place. *decided says whether this packet decided it. */
+static bool server_admit(picoquic_cnx_t* cnx, bool has_device, uint64_t device, uint64_t now, bool* decided) {
+    *decided = false;
     if (!server_alive(cnx)) {
         return true;
     }
@@ -902,6 +903,7 @@ static bool server_admit(picoquic_cnx_t* cnx, bool has_device, uint64_t device, 
     if (ctx->device_decided) {
         return true;
     }
+    *decided = true;
     ctx->device_decided = true;
     ctx->has_device = has_device;
     ctx->device = device;
@@ -1395,6 +1397,169 @@ static void seen_take(uint64_t h, uint64_t now) {
     seen_packets.count++;
 }
 
+/* The first flight of connections server_admit refused, kept for when the
+ * client gets in. A refused connection goes at once, and what it had of the
+ * ClientHello with it; the client must send that again, and picoquic's
+ * client does not: until it has sent the whole ClientHello it repeats
+ * nothing (client_init: no loss recovery), and past its first window (ten
+ * packets of the MTU) it sends no more of it until some of that window is
+ * acknowledged. A ClientHello longer than ten packets (OpenSSL 3.5's hybrid
+ * key share at any zone, 1.4 KB; any at a zone near the longest) whose
+ * first window went unanswered left the client sending PINGs until its
+ * handshake gave up, 30 s: a device's client restarted at once got in past
+ * the eviction with nothing of its handshake. Its connection gets the
+ * flight when it is taken (server_give_held), and the server's first
+ * answer acknowledges it.
+ *
+ * One flight per device (its newest connection; per ICID without a
+ * device), as many flights as --max-connections, the oldest giving way,
+ * each for as long as a client's handshake waits (30 s). Copies of a
+ * packet are kept once. */
+#define HELD_PACKETS 16       /* the first window (10) and some to spare */
+#define HELD_PACKET_MAX 160   /* a name of 253 characters carries at most 158 bytes */
+#define HELD_FLIGHT_US (30 * 1000000ULL)
+typedef struct {
+    bool used;
+    bool has_device;
+    uint64_t device;
+    picoquic_connection_id_t icid;
+    uint64_t since;
+    size_t count;
+    uint64_t hash[HELD_PACKETS];
+    uint16_t length[HELD_PACKETS];
+    uint8_t packet[HELD_PACKETS][HELD_PACKET_MAX];
+} held_flight_t;
+static held_flight_t* held_flights;
+static size_t held_flights_max;
+static size_t held_flights_used;
+
+static bool held_flight_of(const held_flight_t* f, const picoquic_connection_id_t* icid, bool has_device, uint64_t device) {
+    return f->used && f->has_device == has_device && (!has_device || f->device == device) &&
+        picoquic_compare_connection_id(&f->icid, icid) == 0;
+}
+
+static void held_flight_free(held_flight_t* f) {
+    f->used = false;
+    held_flights_used--;
+}
+
+/* Keeps a packet of a connection server_admit refused. */
+static void server_hold(picoquic_cnx_t* cnx, const uint8_t* packet, size_t length, uint64_t hash,
+                        bool has_device, uint64_t device, uint64_t now) {
+    if (held_flights == NULL || length > HELD_PACKET_MAX) {
+        return;
+    }
+    const picoquic_connection_id_t icid = picoquic_get_initial_cnxid(cnx);
+    held_flight_t* f = NULL;
+    held_flight_t* oldest = NULL;
+    held_flight_t* free_one = NULL;
+    for (size_t i = 0; i < held_flights_max; i++) {
+        held_flight_t* h = &held_flights[i];
+        if (h->used && now - h->since >= HELD_FLIGHT_US) {
+            held_flight_free(h);
+        }
+        if (!h->used) {
+            if (free_one == NULL) {
+                free_one = h;
+            }
+            continue;
+        }
+        if (held_flight_of(h, &icid, has_device, device)) {
+            f = h;
+            break;
+        }
+        if (has_device && h->has_device && h->device == device) {
+            /* The device's older connection: the client that made it is
+             * gone or restarted, and this one is the device's newest. */
+            f = h;
+            f->count = 0;
+            f->icid = icid;
+            f->since = now;
+            break;
+        }
+        if (oldest == NULL || h->since < oldest->since) {
+            oldest = h;
+        }
+    }
+    if (f == NULL) {
+        f = free_one != NULL ? free_one : oldest;
+        if (f == NULL) {
+            return;
+        }
+        if (!f->used) {
+            held_flights_used++;
+        }
+        f->used = true;
+        f->has_device = has_device;
+        f->device = device;
+        f->icid = icid;
+        f->since = now;
+        f->count = 0;
+    }
+    for (size_t i = 0; i < f->count; i++) {
+        if (f->hash[i] == hash) {
+            return; /* a copy, or a resolver's retry */
+        }
+    }
+    if (f->count < HELD_PACKETS) {
+        memcpy(f->packet[f->count], packet, length);
+        f->length[f->count] = (uint16_t)length;
+        f->hash[f->count] = hash;
+        f->count++;
+    }
+}
+
+/* Deletes the connections picoquic made in the call of this receive time
+ * other than keep: a later segment of the datagram with another connection
+ * ID makes one before it is refused, and nothing ever takes it (review: one
+ * a query, each held a place for the handshake's 10 s). New ones go first
+ * in its list, with the call's time, which no other call had. */
+static void server_drop_made(picoquic_quic_t* quic, uint64_t receive_time, const picoquic_cnx_t* keep) {
+    for (picoquic_cnx_t* cnx = picoquic_get_first_cnx(quic); cnx != NULL && cnx->start_time == receive_time;) {
+        picoquic_cnx_t* next = picoquic_get_next_cnx(cnx);
+        if (cnx != keep) {
+            picoquic_delete_cnx(cnx);
+        }
+        cnx = next;
+    }
+}
+
+/* Gives a connection server_admit has just taken the packets kept of its
+ * refused first flight, each as received now (a time no earlier call had),
+ * remembered as taken for copies. */
+static void server_give_held(picoquic_quic_t* quic, picoquic_cnx_t* cnx, bool has_device, uint64_t device,
+                             struct sockaddr_storage* peer_addr, struct sockaddr_storage* local_addr,
+                             uint64_t* last_receive_time) {
+    if (held_flights_used == 0) {
+        return;
+    }
+    const picoquic_connection_id_t icid = picoquic_get_initial_cnxid(cnx);
+    for (size_t i = 0; i < held_flights_max; i++) {
+        held_flight_t* f = &held_flights[i];
+        if (!held_flight_of(f, &icid, has_device, device)) {
+            continue;
+        }
+        for (size_t k = 0; k < f->count && cnx->cnx_state < picoquic_state_disconnecting; k++) {
+            uint64_t receive_time = picoquic_current_time();
+            if (receive_time <= *last_receive_time) {
+                receive_time = *last_receive_time + 1;
+            }
+            *last_receive_time = receive_time;
+            picoquic_cnx_t* got_cnx = NULL;
+            int got_path_id = -1;
+            int ret = picoquic_incoming_packet_path_ex(quic, f->packet[k], f->length[k],
+                (struct sockaddr*)peer_addr, (struct sockaddr*)local_addr, 0, 0,
+                &got_cnx, &got_path_id, receive_time);
+            server_drop_made(quic, receive_time, NULL);
+            if (ret == 0 && got_cnx == cnx && cnx->latest_receive_time == receive_time) {
+                seen_take(f->hash[k], receive_time);
+            }
+        }
+        held_flight_free(f);
+        return;
+    }
+}
+
 /* A path a packet can go on: not demoted nor about to be (a failed
  * challenge: prepare demotes it and clears its connection ID before using
  * it, review), with the peer's connection ID. */
@@ -1517,23 +1682,17 @@ static int server_loop(picoquic_quic_t* quic, slipstream_server_ctx_t* default_c
                 free(decoded);
                 continue; /* a copy: answered empty */
             }
+            /* The packet as it came, for server_hold (picoquic is given
+             * its buffer to work in). */
+            uint8_t packet[HELD_PACKET_MAX];
+            const size_t packet_len = (size_t)decoded_len <= sizeof(packet) ? (size_t)decoded_len : 0;
+            memcpy(packet, decoded, packet_len);
             int ret = picoquic_incoming_packet_path_ex(quic, decoded, (size_t)decoded_len,
                 (struct sockaddr*)&peer_addr, (struct sockaddr*)&local_addr, 0, 0,
                 &last_cnx, &last_path_id, receive_time);
             free(decoded);
-            /* Connections picoquic made in this call and left: a later
-             * segment of the datagram with another connection ID makes one
-             * before it is refused, and nothing ever takes it (review: one
-             * a query, each held a place for the handshake's 10 s). New
-             * ones go first in its list, with this call's time, which no
-             * other call had. */
-            for (picoquic_cnx_t* cnx = picoquic_get_first_cnx(quic); cnx != NULL && cnx->start_time == receive_time;) {
-                picoquic_cnx_t* next = picoquic_get_next_cnx(cnx);
-                if (cnx != last_cnx) {
-                    picoquic_delete_cnx(cnx);
-                }
-                cnx = next;
-            }
+            /* Connections picoquic made in this call and left. */
+            server_drop_made(quic, receive_time, last_cnx);
             if (last_cnx != NULL) {
                 server_keep_horizon(last_cnx);
             }
@@ -1554,15 +1713,28 @@ static int server_loop(picoquic_quic_t* quic, slipstream_server_ctx_t* default_c
             if (ret != 0 || last_cnx == NULL || last_cnx->latest_receive_time != receive_time) {
                 continue; /* answered empty */
             }
-            if (!server_admit(last_cnx, slot->has_device, slot->device, receive_time)) {
+            bool decided = false;
+            if (!server_admit(last_cnx, slot->has_device, slot->device, receive_time, &decided)) {
                 /* The server or the device has its connections: the new
-                 * one goes, and the reaper deletes it. Answered empty (the
-                 * client tries again, where picoquic's SERVER_BUSY ended
-                 * it); a retry of the same packet is no copy. */
+                 * one goes at once, its packet kept for when the client
+                 * gets in (server_hold; the next packets of its flight
+                 * make a connection each, refused and kept the same way).
+                 * Answered empty (the client tries again, where picoquic's
+                 * SERVER_BUSY ended it); a retry of the same packet is no
+                 * copy. No query is bound to it: this was the first packet
+                 * taken for it. */
+                if (packet_len > 0) {
+                    server_hold(last_cnx, packet, packet_len, packet_hash, slot->has_device, slot->device, receive_time);
+                }
                 picoquic_connection_disconnect(last_cnx);
+                picoquic_delete_cnx(last_cnx);
                 continue;
             }
             seen_take(packet_hash, receive_time);
+            if (decided) {
+                server_give_held(quic, last_cnx, slot->has_device, slot->device, &peer_addr, &local_addr,
+                    &last_receive_time);
+            }
             slot->s.cnx = last_cnx;
             slot->s.path_id = last_path_id;
             if (last_path_id >= 0 && last_path_id < last_cnx->nb_paths && last_cnx->path[last_path_id] != NULL) {
@@ -1678,6 +1850,13 @@ int picoquic_slipstream_server(const slipstream_server_config_t* cfg) {
         seen_packets.seed = picoquic_current_time();
     }
     seen_packets.started = picoquic_current_time();
+    /* Refused first flights (server_hold): ~2.8 KB each. */
+    held_flights_max = cfg->max_connections;
+    held_flights = calloc(held_flights_max, sizeof(held_flight_t));
+    if (held_flights == NULL) {
+        fprintf(stderr, "Could not allocate the memory of refused first flights\n");
+        return -1;
+    }
 
     /* A target socket per stream: a connection may have about 1.5 times
      * --max-streams at once (picoquic opens the next ones before the
@@ -1819,6 +1998,8 @@ int picoquic_slipstream_server(const slipstream_server_config_t* cfg) {
     free(default_context.poll_fds);
     free(default_context.poll_streams);
     picoquic_free(quic);
+    free(held_flights);
+    held_flights = NULL;
     free(server_domain_name);
     server_domain_name = NULL;
 
