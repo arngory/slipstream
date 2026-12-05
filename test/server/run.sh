@@ -52,6 +52,11 @@ echo "ok: UDP echo, hostile and mutated queries, no key log"
 # copies of the client's queries from another address get nothing of the
 # connection (slipstream-v1 §1 item 5)
 python3 "$here/replay.py" 25301 25300 "$work/replay.status" & pids+=($!)
+# Not before it listens: the client's first flight went to a closed port,
+# all of it, and picoquic's client never sends a ClientHello longer than
+# its first window again (OpenSSL 3.5's hybrid key share): it waited out
+# its handshake (30 s).
+sleep 0.3
 "$build/slipstream-client" -l 25401 -r 127.0.0.1:25301 -d t.example >client-replay.log 2>&1 & pids+=($!)
 sleep 2
 echo_through 25401 || fail "echo with copies of the queries"
