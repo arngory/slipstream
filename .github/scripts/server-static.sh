@@ -1,8 +1,9 @@
 #!/bin/sh
 # Builds slipstream-server static on Alpine
 # (musl, OpenSSL linked in): one binary that runs on any Linux of its
-# architecture, as raycontrol ships it. Run inside alpine:3.20 with the
-# source at /src: server-static.sh BUILD_DIR
+# architecture, as raycontrol ships it. Run inside the Alpine image
+# .github/workflows/server.yml pins with the source at /src:
+# server-static.sh BUILD_DIR
 set -eu
 build="${1:-build-static}"
 apk add --no-cache build-base cmake ninja meson pkgconf git linux-headers \

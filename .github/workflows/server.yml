@@ -40,8 +40,25 @@ jobs:
         with:
           submodules: recursive
 
+      # alpine:3.24.4 by its multi-arch index digest (both legs take their
+      # platform's image from it). OpenSSL comes from the branch's repository
+      # at build time (apk add), not from the image: the next step says which.
       - name: Static server (Alpine, musl, OpenSSL linked in)
-        run: docker run --rm -v "$PWD":/src -w /src alpine:3.20 sh .github/scripts/server-static.sh build-static
+        run: docker run --rm -v "$PWD":/src -w /src alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf sh .github/scripts/server-static.sh build-static
+
+      # The OpenSSL linked in, for the release notes. Series before 3.5 are
+      # past their end of life (3.0 to 3.4: openssl-library.org/policies/releasestrat),
+      # and 3.5.10 fixes the advisories published up to 2026-12-01: an older
+      # one fails the build.
+      - name: OpenSSL in the server
+        run: |
+          min=3.5.10
+          v=$(grep -a -o 'OpenSSL [0-9]\+\.[0-9]\+\.[0-9]\+ [0-9]\+ [A-Z][a-z]\+ [0-9]\{4\}' build-static/slipstream-server | sort -u)
+          echo "$v"
+          echo "slipstream-server-linux-${{ matrix.arch }}: $v" >> "$GITHUB_STEP_SUMMARY"
+          [ -n "$v" ] && [ "$(printf '%s\n' "$v" | wc -l)" = 1 ] || { echo "not one OpenSSL version string: '$v'"; exit 1; }
+          have=$(echo "$v" | cut -d' ' -f2)
+          [ "$(printf '%s\n' "$min" "$have" | sort -V | head -1)" = "$min" ] || { echo "OpenSSL $have is older than $min"; exit 1; }
 
       - name: A client for the checks
         run: |
