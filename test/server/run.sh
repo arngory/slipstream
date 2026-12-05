@@ -52,6 +52,11 @@ echo "ok: UDP echo, hostile and mutated queries, no key log"
 # copies of the client's queries from another address get nothing of the
 # connection (slipstream-v1 §1 item 5)
 python3 "$here/replay.py" 25301 25300 "$work/replay.status" & pids+=($!)
+# Not before it listens: the client's first flight went to a closed port,
+# all of it, and picoquic's client never sends a ClientHello longer than
+# its first window again (OpenSSL 3.5's hybrid key share): it waited out
+# its handshake (30 s).
+sleep 0.3
 "$build/slipstream-client" -l 25401 -r 127.0.0.1:25301 -d t.example >client-replay.log 2>&1 & pids+=($!)
 sleep 2
 echo_through 25401 || fail "echo with copies of the queries"
@@ -109,6 +114,31 @@ kill -9 "$a1" "$a2"; wait "$a1" "$a2" 2>/dev/null || true
 echo_through 25423 || fail "the device's client restarted at once"
 grep -q 'gives way to its new one' device.log || fail "no eviction logged: $(tail -3 device.log)"
 echo "ok: a device's connections at once, another device beside it, a restart gets in"
+
+# The same restart on a long zone: a ClientHello in more packets than the
+# client's first window (ten of its MTU), as one with OpenSSL 3.5's hybrid
+# key share is at any zone. The restarted client's first flight is refused
+# while the old connection holds the device's place, and picoquic's client
+# sends none of it again: it repeats nothing until it has sent the whole
+# ClientHello, and sends no more of it until some of that window is
+# acknowledged, only PINGs until its handshake gives up (30 s). The server
+# keeps the refused flight and gives it to the connection that gets in.
+kill "$front_pid"; wait "$front_pid" 2>/dev/null || true
+zone="$(printf '%060d' 0 | tr 0 z).$(printf '%045d' 0 | tr 0 y).t.example" # 116 characters
+sock="$work/long.sock"
+"$server_bin" -a 127.0.0.1:25201 -c cert.pem -k key.pem -d "$zone" -n picoquic_sample -f "$sock" -u "$(id -u)" -t 8 \
+  -i 12 --max-connections-per-device 1 >long.log 2>&1 & pids+=($!)
+sleep 0.3
+python3 "$here/front.py" 25350 "$sock" 8 "$zone" dev-a & front_pid=$!; pids+=($front_pid)
+sleep 0.3
+"$build/slipstream-client" -l 25450 -r 127.0.0.1:25350 -d "pppppppppppppppp.$zone" >long-a1.log 2>&1 & a1=$!; pids+=($a1)
+sleep 2
+echo_through 25450 || fail "echo on a long zone"
+kill -9 "$a1"; wait "$a1" 2>/dev/null || true
+"$build/slipstream-client" -l 25451 -r 127.0.0.1:25350 -d "pppppppppppppppp.$zone" >long-a2.log 2>&1 & pids+=($!)
+echo_through 25451 25 || fail "the device's client restarted at once on a long zone: $(tail -3 long.log)"
+grep -q 'gives way to its new one' long.log || fail "no eviction logged on a long zone: $(tail -3 long.log)"
+echo "ok: a restart on a long zone gets in (a first flight past the client's window)"
 
 # Connections that hold no place: closed in the handshake (a context
 # outlived one and locked its device out for good), handshakes failed on
