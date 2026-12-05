@@ -1412,7 +1412,8 @@ static void seen_take(uint64_t h, uint64_t now) {
  * answer acknowledges it.
  *
  * One flight per device (its newest connection; per ICID without a
- * device), as many flights as --max-connections, the oldest giving way,
+ * device), as many flights as --max-connections, the oldest giving way
+ * (a device's flight to any, one without a device only to another without),
  * each for as long as a client's handshake waits (30 s). Copies of a
  * packet are kept once. */
 #define HELD_PACKETS 16       /* the first window (10) and some to spare */
@@ -1477,7 +1478,9 @@ static void server_hold(picoquic_cnx_t* cnx, const uint8_t* packet, size_t lengt
             f->since = now;
             break;
         }
-        if (oldest == NULL || h->since < oldest->since) {
+        /* A flight without a device (no key checked) never pushes out a
+         * device's: anyone can make those (review). */
+        if ((has_device || !h->has_device) && (oldest == NULL || h->since < oldest->since)) {
             oldest = h;
         }
     }
@@ -1538,6 +1541,10 @@ static void server_give_held(picoquic_quic_t* quic, picoquic_cnx_t* cnx, bool ha
         held_flight_t* f = &held_flights[i];
         if (!held_flight_of(f, &icid, has_device, device)) {
             continue;
+        }
+        if (picoquic_current_time() - f->since >= HELD_FLIGHT_US) {
+            held_flight_free(f); /* its client gave up long since */
+            return;
         }
         for (size_t k = 0; k < f->count && cnx->cnx_state < picoquic_state_disconnecting; k++) {
             uint64_t receive_time = picoquic_current_time();

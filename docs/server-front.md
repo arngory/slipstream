@@ -65,7 +65,8 @@ takes as a protocol violation) gets the close in its answer: the connection goes
 
 A new connection over a limit goes at once, answered empty, but its packets are kept: the device's newest refused
 connection (per Initial connection ID without a device), up to 16 packets, as many such flights as
-`--max-connections`, each for 30 s. When the client gets in (its old connection silent 5 s, or a place free), the
+`--max-connections`, each for 30 s; with all of them taken the oldest gives way, but one without a device only to
+another without (anyone can make those, and they must not push out a device's). When the client gets in (its old connection silent 5 s, or a place free), the
 connection is given them before its first answer, which acknowledges them. picoquic's client sends nothing of its
 ClientHello again until it has sent all of it, and sends no more of it than its first window (ten packets) until part
 of that is acknowledged: a ClientHello longer than that (OpenSSL 3.5's hybrid key share at any zone, or any at a zone
