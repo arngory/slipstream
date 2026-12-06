@@ -218,6 +218,7 @@ try:
     refused_at_start("not an IPv4 listen address", "--pin=" + pin, "--tcp-listen-host=localhost")
     refused_at_start("--dnsauth without its key", "--pin=" + pin, "--dnsauth")
     refused_at_start("a short dnsauth key", "--pin=" + pin, "--dnsauth", env={"SLIPSTREAM_DNSAUTH_KEY": "0b48"})
+    refused_at_start("a short pin in the environment", env={"SLIPSTREAM_PIN": pin[:20]})
     refused_at_start("a dnsauth key without --dnsauth", "--pin=" + pin, env={"SLIPSTREAM_DNSAUTH_KEY": DNSAUTH_KEY})
 
     # the pin decides, the name is a cover: any SNI
@@ -315,6 +316,22 @@ try:
     if dict(procs)["tagged, the clock behind"].poll() == 1:
         failures.append("tagged, the clock behind: exit 1, its arguments refused")
     check("quiet", ask(7007, time.monotonic() + 60), b"answer to hello\n")
+    # the node's values from the environment, none in the arguments (which any local user reads in /proc/<pid>/cmdline)
+    env_node = start("env node", [CLIENT, "--congestion-control=bbr", "--tcp-listen-port=7010",
+                                  "--resolver=127.0.0.1:%d" % DNS_PORT],
+                     {"SLIPSTREAM_DOMAIN": DOMAIN, "SLIPSTREAM_PIN": pin, "SLIPSTREAM_ALPN": "picoquic_sample",
+                      "SLIPSTREAM_SNI": "env-sni.example.net"})
+    check("env node", ask(7010, time.monotonic() + 60), b"answer to hello\n")
+    with open("/proc/%d/cmdline" % env_node.pid, "rb") as cmdline:
+        cmd = cmdline.read().decode()
+    for value in (DOMAIN, pin, "picoquic_sample", "env-sni.example.net"):
+        if value in cmd:
+            failures.append("env node: %r is in the command line" % value)
+    # an argument wins over the environment: the wrong pin in it, the right one in the environment, the wrong pin held
+    client("env pin, argument wins", 7011, "--pin=" + other_pin, env={"SLIPSTREAM_PIN": pin})
+    dict(procs)["env pin, argument wins"].wait(timeout=30)
+    if dict(procs)["env pin, argument wins"].returncode != 3:
+        failures.append("env pin, argument wins: exit %s, want 3" % dict(procs)["env pin, argument wins"].returncode)
     print("fronts: the key %s, another key %s, another clock %s" % (tagged_front, other_front, clock_front))
     if tagged_front["passed"] == 0 or tagged_front["refused"] != 0:
         failures.append("the key's front: %s, want every query passed" % tagged_front)

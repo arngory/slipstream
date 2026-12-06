@@ -50,6 +50,11 @@ $ openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform der \
 Give values with `=` (`--pin=<pin>`, `--clock-offset=<seconds>`): a pin starts with `-` for about one key in 64, and
 the clock offset is negative when the node's clock is behind; as the next word, such a value is taken for options.
 
+The node's identifying values may come from the environment instead of the arguments, which other local processes
+read in `/proc/<pid>/cmdline`: `SLIPSTREAM_DOMAIN`, `SLIPSTREAM_PIN`, `SLIPSTREAM_ALPN`, `SLIPSTREAM_SNI`. An argument
+wins over its variable, so callers that pass arguments work as before. The client never prints these values and
+removes the variables from its environment once read.
+
 `--insecure` takes any certificate instead (for tests: the tunnel is then open to whoever answers). `--alpn` and
 `--sni` set what the TLS ClientHello carries (defaults: `picoquic_sample`, `test.example.com`); the client listens on
 `--tcp-listen-host` (default `127.0.0.1`). The TLS keys are not logged.

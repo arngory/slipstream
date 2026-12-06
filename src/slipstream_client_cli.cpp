@@ -18,11 +18,11 @@ struct ClientArgs : MainArguments<ClientArgs> {
     std::vector<std::string> resolver = option("resolver", 'r', "Slipstream server resolver address (e.g., 1.1.1.1, 8.8.8.8:53, or [2001:db8::1]:53 for IPv6). Can be specified multiple times. (Required)");
     std::string congestion_control = option("congestion-control", 'c', "Congestion control algorithm (bbr, dcubic) (default: dcubic)") = "dcubic";
     bool gso = option('g', "GSO enabled (true/false) (default: false). Use --gso or --gso=true to enable.");
-    std::string domain = option("domain", 'd', "Domain name used for the covert channel (Required)");
+    std::string domain = option("domain", 'd', "Domain name used for the covert channel (Required; or SLIPSTREAM_DOMAIN)");
     int keep_alive_interval = option("keep-alive-interval", 't', "Send keep alive pings at this interval (default: 400, disabled: 0)") = 400;
-    std::string alpn = option("alpn", '\0', "The ALPN the server takes (default: " SLIPSTREAM_ALPN ")") = SLIPSTREAM_ALPN;
-    std::string sni = option("sni", '\0', "The server name the TLS ClientHello carries (default: " SLIPSTREAM_SNI ")") = SLIPSTREAM_SNI;
-    std::string pin = option("pin", '\0', "The server's public key: base64url SHA-256 of its SubjectPublicKeyInfo (Required unless --insecure)");
+    std::string alpn = option("alpn", '\0', "The ALPN the server takes (or SLIPSTREAM_ALPN; default: " SLIPSTREAM_ALPN ")");
+    std::string sni = option("sni", '\0', "The server name the TLS ClientHello carries (or SLIPSTREAM_SNI; default: " SLIPSTREAM_SNI ")");
+    std::string pin = option("pin", '\0', "The server's public key: base64url SHA-256 of its SubjectPublicKeyInfo (Required unless --insecure; or SLIPSTREAM_PIN)");
     bool insecure = option("insecure", '\0', "Take any certificate the server shows (no --pin): the tunnel is open to whoever answers");
     bool dnsauth = option("dnsauth", '\0', "dnsauth-v2 on every query with the device's key from SLIPSTREAM_DNSAUTH_KEY (64 hex)");
     int clock_offset = option("clock-offset", '\0', "With --dnsauth: the node's clock less this one, in seconds (default: 0)") = 0;
@@ -38,6 +38,19 @@ struct ClientArgs : MainArguments<ClientArgs> {
 };
 
 const std::string ClientArgs::version = "slipstream-client 0.1";
+
+/* A node's identifying value (domain, pin, ALPN, SNI) may come from the environment, so that it is not in the
+ * arguments, which any local user reads in /proc/<pid>/cmdline. An argument wins. The value is never printed. */
+static void value_from_env(std::string& value, const char* name) {
+    const char* env = getenv(name);
+    if (env != NULL && value.empty()) {
+        value = env;
+    }
+    if (env != NULL) {
+        OPENSSL_cleanse((void*)env, strlen(env));
+        unsetenv(name);
+    }
+}
 
 int main(int argc, char** argv) {
     int exit_code = 0;
@@ -61,9 +74,20 @@ int main(int argc, char** argv) {
     setbuf(stdout, NULL);
     setbuf(stderr, NULL);
 
+    value_from_env(args.domain, "SLIPSTREAM_DOMAIN");
+    value_from_env(args.pin, "SLIPSTREAM_PIN");
+    value_from_env(args.alpn, "SLIPSTREAM_ALPN");
+    value_from_env(args.sni, "SLIPSTREAM_SNI");
+    if (args.alpn.empty()) {
+        args.alpn = SLIPSTREAM_ALPN;
+    }
+    if (args.sni.empty()) {
+        args.sni = SLIPSTREAM_SNI;
+    }
+
     /* Check mandatory client arguments */
     if (args.domain.empty()) {
-        std::cerr << "Client error: Missing required --domain option" << std::endl;
+        std::cerr << "Client error: Missing required --domain option (or SLIPSTREAM_DOMAIN)" << std::endl;
         exit(1);
     }
     if (args.resolver.empty()) {
@@ -71,7 +95,7 @@ int main(int argc, char** argv) {
         exit(1);
     }
     if (args.pin.empty() && !args.insecure) {
-        std::cerr << "Client error: Missing required --pin option (or --insecure to take any certificate)" << std::endl;
+        std::cerr << "Client error: Missing required --pin option (or SLIPSTREAM_PIN, or --insecure to take any certificate)" << std::endl;
         exit(1);
     }
     if (!args.pin.empty() && args.insecure) {
