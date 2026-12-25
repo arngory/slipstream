@@ -35,6 +35,12 @@
 #ifndef SLIPSTREAM_CLIENT_WINDOW
 #define SLIPSTREAM_CLIENT_WINDOW (256 * 1024)
 #endif
+
+/* The one key exchange offered, alone in the key share and the supported groups. With OpenSSL 3.5 picoquic's default
+ * puts the hybrid X25519MLKEM768 first: its share of 1216 bytes costs the DNS hop ~13 more queries of 149-byte
+ * packets, ~100 of 64-byte ones, and a server of OpenSSL 3.3 answers it with a HelloRetryRequest (a round trip more).
+ * The hop's server key is pinned, and the stage inside it has its own encryption. */
+#define SLIPSTREAM_CLIENT_KEY_EXCHANGE PTLS_GROUP_X25519
 #include "slipstream_inline_dots.h"
 #include "slipstream_pin.h"
 #include "slipstream_utils.h"
@@ -904,6 +910,12 @@ int picoquic_slipstream_client(const char* listen_host, int listen_port, struct 
     if (quic == NULL) {
         /* among the causes, an initial send MTU picoquic does not take (picoquic_set_initial_send_mtu) */
         fprintf(stderr, "Could not create the QUIC context (packet size %d)\n", mtu);
+        return -1;
+    }
+    /* -1 when no TLS backend linked in has it */
+    if (picoquic_set_key_exchange(quic, SLIPSTREAM_CLIENT_KEY_EXCHANGE) != 0) {
+        fprintf(stderr, "Could not set the key exchange to X25519\n");
+        picoquic_free(quic);
         return -1;
     }
     picoquic_tp_t tp = *picoquic_get_default_tp(quic);
