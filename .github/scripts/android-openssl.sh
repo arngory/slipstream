@@ -3,8 +3,8 @@
 set -euo pipefail
 ndk=$1 abi=$2 prefix=$3
 api=23
-version=3.5.9
-sha256=603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+version=3.5.10
+sha256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 case "$abi" in
   arm64-v8a) target=android-arm64 ;;
   armeabi-v7a) target=android-arm ;;
